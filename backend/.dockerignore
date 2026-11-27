@@ -1,0 +1,6 @@
+*
+!Dockerfile
+!.dockerignore
+!requirements.txt
+!gunicorn.conf.py
+!main.py

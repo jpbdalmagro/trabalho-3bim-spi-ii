@@ -5,16 +5,21 @@ import threading
 import time
 import unicodedata
 from collections import defaultdict, deque
+from contextlib import contextmanager
+from pathlib import Path
 
 import psycopg
 from dotenv import load_dotenv
 from flask import Flask, g, jsonify, request
 from psycopg import errors as pg_errors
-from psycopg.conninfo import make_conninfo
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from werkzeug.exceptions import HTTPException
 
-load_dotenv()
+backend_dir = Path(__file__).resolve().parent
+for env_file in (".env.local", ".env"):
+    for directory in (backend_dir, backend_dir.parent):
+        load_dotenv(directory / env_file, override=False)
 
 app = Flask(__name__)
 
@@ -29,6 +34,27 @@ def _env_int(nome: str, padrao: int) -> int:
 
 
 # Configurações de conexão com o banco de dados PostgreSQL
+database_url = os.getenv("DATABASE_URL", "").strip()
+
+
+def validar_url_neon(url: str) -> tuple[str, str]:
+    if not url.startswith(("postgresql://", "postgres://")):
+        raise RuntimeError("REQUIRE_NEON=1 exige uma DATABASE_URL do Neon.")
+    try:
+        parametros = conninfo_to_dict(url)
+    except psycopg.ProgrammingError:
+        raise RuntimeError("DATABASE_URL inválida para o modo Neon.") from None
+
+    host = parametros.get("host", "")
+    banco = parametros.get("dbname", "")
+    if "," in host or not host.rstrip(".").lower().endswith(".neon.tech") or not banco:
+        raise RuntimeError("Informe um único host do Neon e o nome do banco na DATABASE_URL.")
+    if parametros.get("hostaddr") or parametros.get("service") or os.getenv("PGHOSTADDR") or os.getenv("PGSERVICE"):
+        raise RuntimeError("Remova hostaddr, service, PGHOSTADDR e PGSERVICE para usar o modo Neon.")
+    return host, banco
+
+
+neon_destino = validar_url_neon(database_url) if os.getenv("REQUIRE_NEON") == "1" else None
 db_user = os.getenv("DB_USER", "spi")
 db_password = os.getenv("DB_PASSWORD", "spi")
 db_host = os.getenv("DB_HOST", "localhost")
@@ -36,8 +62,6 @@ db_port = os.getenv("DB_PORT", "5432")
 db_name = os.getenv("DB_NAME", "spi")
 
 db_string = make_conninfo(user=db_user, password=db_password, host=db_host, port=db_port, dbname=db_name)
-
-app.config["DB_URL"] = db_string
 
 # Paginação: limite padrão e limite máximo de registros por página
 MAX_LIMIT = 100
@@ -274,14 +298,25 @@ def liberar_recursos_requisicao(exc=None):
 # Banco de dados
 # ---------------------------------------------------------------------------
 
+@contextmanager
 def get_db_connection():
-    """Retorna uma conexão ativa com o PostgreSQL configurada com dict_row."""
-    return psycopg.connect(
-        db_string,
-        row_factory=dict_row,
-        connect_timeout=5,
-        options=f"-c statement_timeout={QUERY_TIMEOUT_MS}",
-    )
+    """Abre uma conexão com timeout por consulta e SSL obrigatório para DATABASE_URL."""
+    kwargs = {"row_factory": dict_row, "connect_timeout": 5}
+    if database_url:
+        sslmode = conninfo_to_dict(database_url).get("sslmode")
+        if sslmode not in {"require", "verify-ca", "verify-full"}:
+            kwargs["sslmode"] = "require"
+
+        # O pool do Neon usa transações. A configuração local dura apenas
+        # enquanto esta conexão mantém a transação da requisição aberta.
+        with psycopg.connect(database_url, **kwargs) as conn:
+            if neon_destino and ((conn.info.host, conn.info.dbname) != neon_destino or not conn.pgconn.ssl_in_use):
+                raise psycopg.OperationalError("A sessão do Neon está sem SSL ou aponta para outro destino.")
+            conn.execute("SELECT set_config('statement_timeout', %s, true)", (str(QUERY_TIMEOUT_MS),))
+            yield conn
+    else:
+        with psycopg.connect(db_string, options=f"-c statement_timeout={QUERY_TIMEOUT_MS}", **kwargs) as conn:
+            yield conn
 
 
 def traduzir_erro_banco(exc: Exception) -> ApiError:
@@ -293,9 +328,9 @@ def traduzir_erro_banco(exc: Exception) -> ApiError:
             "Refine os filtros e tente novamente.",
         )
     if isinstance(exc, psycopg.OperationalError):
-        app.logger.error("Banco de dados indisponível: %s", exc)
+        app.logger.error("Banco de dados indisponível (%s)", type(exc).__name__)
         return ApiError(503, "BANCO_INDISPONIVEL", "Banco de dados indisponível no momento.")
-    app.logger.exception("Erro ao consultar o banco de dados: %s", exc)
+    app.logger.error("Erro ao consultar o banco de dados (%s, SQLSTATE %s)", type(exc).__name__, exc.sqlstate)
     return ApiError(500, "ERRO_BANCO_DE_DADOS", "Erro ao consultar o banco de dados.")
 
 
@@ -414,20 +449,28 @@ def home():
 @app.get("/health")
 def health():
     try:
+        detalhes_banco = {}
         with get_db_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
                 cur.fetchone()
+            if neon_destino:
+                detalhes_banco = {
+                    "database_provider": "neon",
+                    "database_name": conn.info.dbname,
+                    "database_ssl": conn.pgconn.ssl_in_use,
+                }
         return jsonify({
             "status": "healthy",
             "database": "connected",
+            **detalhes_banco,
             "concorrencia": {
                 "ativas": concurrency_limiter.ativas,
                 "limite": concurrency_limiter.max_concorrentes,
             },
         }), 200
     except Exception as exc:
-        app.logger.error("Health check falhou: %s", exc)
+        app.logger.error("Health check falhou (%s)", type(exc).__name__)
         return jsonify({
             "status": "unhealthy",
             "database": "disconnected",

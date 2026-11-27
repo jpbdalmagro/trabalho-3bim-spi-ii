@@ -5,8 +5,8 @@ bind = f"0.0.0.0:{os.getenv('PORT', '8000')}"
 
 # Concorrência: workers (processos) e threads por worker
 # O modelo 'gthread' permite atender múltiplas requisições simultâneas com I/O concorrente
-workers = int(os.getenv("GUNICORN_WORKERS", "4"))
-threads = int(os.getenv("GUNICORN_THREADS", "8"))
+workers = int(os.getenv("GUNICORN_WORKERS", "1"))
+threads = int(os.getenv("GUNICORN_THREADS", "4"))
 worker_class = "gthread"
 
 # Tamanho da fila de conexões pendentes no socket TCP do SO

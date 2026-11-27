@@ -37,6 +37,91 @@ O PostgreSQL inicia primeiro. O serviço `importador` cria o esquema, carrega os
 
 No deploy, o navegador consulta `/api/servidores` no mesmo domínio do frontend. O Next.js encaminha a requisição à API pela rede do Compose. Se o navegador precisar acessar diretamente um domínio próprio da API, defina `NEXT_PUBLIC_API_URL` antes do build. No servidor de destino, defina `POSTGRES_PASSWORD` antes da criação do volume. A senha padrão de desenvolvimento é `spi`. Em um volume existente, use a senha já configurada no PostgreSQL. A porta local do banco pode ser configurada com `DB_HOST_PORT`.
 
+## Execução local com o Neon já populado
+
+Use Python 3.14 com `venv` e `pip`, além de Node.js 20.9 ou superior com npm. O Node.js 18 do sistema precisa ser substituído ou selecionado por meio de um gerenciador de versões. Mantenha `DATABASE_URL` no `.env.local` da raiz. Para esta execução, os dois processos iniciam diretamente no terminal.
+
+No primeiro terminal, a partir da raiz, instale as dependências do backend e inicie a API.
+
+```bash
+python3 -m venv backend/.venv
+backend/.venv/bin/python -m pip install -r backend/requirements.txt
+env -u DATABASE_URL REQUIRE_NEON=1 FLASK_SKIP_DOTENV=1 backend/.venv/bin/python \
+  -m flask --app backend.main run --host 127.0.0.1 --port 8000
+```
+
+O comando remove um eventual `DATABASE_URL` herdado do terminal e permite que o backend leia seus arquivos de ambiente. Com `REQUIRE_NEON=1`, o Flask recusa o início se a URL não identificar um único host do Neon e um banco. Cada sessão também verifica o destino e a negociação SSL. Fora desse modo, o comportamento padrão do projeto continua disponível. Confira [backend/.env.example](backend/.env.example).
+
+No segundo terminal, a partir da raiz, instale as dependências do frontend e inicie o Next.js.
+
+```bash
+cd frontend
+npm ci
+API_URL=http://127.0.0.1:8000 NEXT_PUBLIC_API_URL= npm run dev -- --hostname 127.0.0.1 --port 3000
+```
+
+Abra [a aplicação](http://127.0.0.1:3000). O Next.js encaminha as buscas para a [API em execução local](http://127.0.0.1:8000). Use o endpoint de saúde e faça uma busca pela rota do frontend para testar o encaminhamento.
+
+```bash
+curl --fail-with-body -sS http://127.0.0.1:8000/health
+curl --fail-with-body -sS 'http://127.0.0.1:3000/api/servidores?orgao=FURG&uf=RS&limite=5'
+```
+
+O endpoint de saúde deve responder HTTP 200 com `status: healthy`, `database_provider: neon`, `database_name: neondb` e `database_ssl: true`. A busca deve retornar `itens` e `paginacao`. Na interface, pesquise **FURG** no campo Órgão, aplique **RS** e abra **Ver detalhes** de um resultado. Use um nome completo retornado para testar a pesquisa exata ou parte do nome para testar a pesquisa por similaridade.
+
+## Deploy individual no Render
+
+Depois de publicar a branch `deploy-individual` no fork, crie dois **Web Services** no painel do Render, começando pela API.
+
+| Campo | API | Frontend |
+| --- | --- | --- |
+| Repository | `jpbdalmagro/trabalho-3bim-spi-ii` | `jpbdalmagro/trabalho-3bim-spi-ii` |
+| Branch | `deploy-individual` | `deploy-individual` |
+| Name sugerido | `spi2-jpbdalmagro-api` | `spi2-jpbdalmagro-web` |
+| Language | Docker | Docker |
+| Instance Type | Free | Free |
+| Region | Virginia | Virginia |
+| Root Directory | `backend` | `frontend` |
+| Dockerfile Path | `./Dockerfile` | `./Dockerfile` |
+| Docker Build Context | `.` | `.` |
+| Docker Command e Pre-Deploy Command | Deixe em branco | Deixe em branco |
+| Health Check Path | `/` | `/` |
+| Auto-Deploy | Off para publicar manualmente | Off para publicar manualmente |
+
+| Serviço | Variável | Valor |
+| --- | --- | --- |
+| API | `DATABASE_URL` | URL PostgreSQL do Neon guardada no teu `.env.local` |
+| API | `REQUIRE_NEON` | `1` |
+| API | `PORT` | `10000` |
+| Frontend | `API_URL` | `https://spi2-jpbdalmagro-api.onrender.com` se esse for o domínio gerado |
+| Frontend | `PORT` | `10000` |
+
+A API usa Gunicorn com um worker e quatro threads por padrão. O frontend é compilado e executado com Node.js 22. Ambos escutam em `0.0.0.0` e leem a porta do ambiente. No Render, configure `DATABASE_URL` e `REQUIRE_NEON` apenas na API. O frontend usa o domínio HTTPS público da API para encaminhar a rota `/api/servidores`. Use o domínio efetivamente exibido no painel, sem o sufixo `/api`. O Dockerfile recebe `API_URL` durante o build, então uma mudança no domínio requer um novo build do frontend. Deixe `NEXT_PUBLIC_API_URL` ausente para usar o encaminhamento pelo Next.js.
+
+Os dois serviços executam apenas a aplicação. Os CSVs, o Docker de importação e os arquivos de ambiente ficam fora das imagens. O health check automático usa `/` para verificar cada processo sem consultar o Neon a cada sondagem. Depois que a API estiver disponível, teste manualmente `/health` no domínio da API e pesquise `FURG` pelo frontend. A resposta de saúde deve indicar `database_provider: neon` e `database_ssl: true`.
+
+Os dois serviços Free compartilham 750 horas mensais por workspace. Cada serviço pode hibernar após 15 minutos sem tráfego de entrada. O primeiro acesso à interface e à API pode precisar esperar os dois processos iniciarem. A comunicação entre eles usa HTTPS público porque serviços Free não recebem tráfego pela rede privada do Render. [Limites do plano Free](https://render.com/docs/free) · [Configuração de Docker no Render](https://render.com/docs/docker) · [Diretórios em um monorepo](https://render.com/docs/monorepo-support).
+
+### Criação do esquema e carga inicial no Neon
+
+Na raiz do repositório, configure `DATABASE_URL` no ambiente ou no arquivo `.env.local` ignorado pelo Git. Prefira a URL da conexão direta do Neon para a carga. O importador valida o host e o banco e exige uma sessão SSL. Instale as dependências e crie só o esquema.
+
+```bash
+python3 -m venv db/.venv
+db/.venv/bin/python -m pip install -r db/requirements.txt
+db/.venv/bin/python db/csv_read_tool.py esquema --destino neon
+```
+
+Quando for a hora de carregar os CSVs, execute na raiz.
+
+```bash
+db/.venv/bin/python db/csv_read_tool.py carga-inicial --destino neon
+```
+
+Se uma etapa falhar, acrescente `--debug` ao comando para ver o tipo de erro, o arquivo e a linha. Para falhas do PostgreSQL, a saída inclui o SQLSTATE quando disponível. O diagnóstico omite a mensagem bruta do driver, que pode conter credenciais ou dados do CSV.
+
+A carga inicial exige o esquema criado e cancela se houver linhas em `carreiras`, `aposentadorias`, `totais_carreira` ou `importacoes`. As duas bases, os índices de consulta e a atualização de `orgaos` são processados em uma transação. Para usar as mesmas etapas com o PostgreSQL local, selecione `--destino local`. Se o `.env.local` contiver a URL do Neon, execute o comando local com `DATABASE_URL=` no ambiente para usar as variáveis `DB_*`.
+
 ### Dados e atualização automática
 
 As duas bases completas estão incluídas no repositório em gzip. Os arquivos são lidos diretamente da imagem do importador.
@@ -48,7 +133,7 @@ As duas bases completas estão incluídas no repositório em gzip. Os arquivos s
 
 As tabelas `carreiras` e `aposentadorias` preservam as colunas de cada fonte. Códigos e matrículas são textuais para manter zeros à esquerda. Valores monetários usam `numeric` e datas usam `date`. As 133 linhas de totais da base de carreiras ficam em `totais_carreira`. A visão `servidores` reúne os vínculos para a API. O catálogo `orgaos` associa as siglas informadas na base de aposentadorias aos nomes correspondentes das duas bases. A UF pertence à unidade pagadora da base de carreiras.
 
-A cada inicialização do importador, o SHA-256 do conteúdo é comparado com a tabela `importacoes`. Só os arquivos alterados são recarregados. A carga usa `COPY` em fluxo e uma transação para os dois arquivos, com bloqueio para execuções simultâneas. Em caso de falha, a transação é revertida. O volume `postgres_data` mantém os dados após `docker compose down`. Ao atualizar um volume do projeto antigo, a tabela original fica disponível em `servidores_legado`.
+No modo automático local usado pelo Compose, o SHA-256 de cada arquivo é comparado com a tabela `importacoes`. Quando um arquivo muda, seus registros anteriores são substituídos. A carga usa `COPY` em fluxo e uma transação para os dois arquivos, com bloqueio para execuções simultâneas. Em caso de falha, a transação é revertida. O volume `postgres_data` mantém os dados após `docker compose down`. Ao atualizar um volume do projeto antigo, a tabela original fica disponível em `servidores_legado`.
 
 Fontes dos registros no Portal Brasileiro de Dados Abertos
 

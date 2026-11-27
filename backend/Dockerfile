@@ -2,10 +2,12 @@ FROM python:3.14.7-alpine
 
 WORKDIR /app
 
-COPY . .
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
 
-RUN python -m pip install --no-cache-dir --upgrade pip && \
-    python -m pip install --no-cache-dir -r requirements.txt
+COPY requirements.txt ./
+RUN python -m pip install --no-cache-dir -r requirements.txt
+COPY gunicorn.conf.py main.py ./
 
 EXPOSE 8000
 
